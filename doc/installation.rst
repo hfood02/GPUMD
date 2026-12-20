@@ -167,6 +167,7 @@ The following example uses default values except for ``type`` and the optional `
   start_lr     1e-3
   stop_lr      1e-7
   weight_decay 0.0
+  energy_shift 0
   batch        2
   epoch        50
   seed         20260831
@@ -181,6 +182,17 @@ The default ``lambda_f`` is 2.0.
 * ``epoch`` sets the number of passes through the training set.
 * ``seed`` is an optional non-negative integer controlling parameter initialization and data shuffling.
   Without an explicit seed, data shuffling can differ between runs.
+
+For fresh training, ``energy_shift 1`` initializes each element's energy contribution from a least-squares fit to all training configurations.
+The default (``energy_shift 0``) keeps the random initialization.
+For configuration :math:`c`, the fit minimizes the sum of squared residuals
+:math:`[w_c (\sum_t N_{ct} e_t - E_c) / N_c]^2` over configurations.
+Here :math:`w_c` is the configuration weight, :math:`N_{ct}` counts atoms of element :math:`t`,
+:math:`N_c` is the total atom count and :math:`E_c` is the reference total energy.
+The fit uses the minimum-norm solution when compositions are linearly dependent and assigns zero shift to absent elements.
+Batch size and GPU partitioning do not change the objective.
+GNEP subtracts the output bias, so it initializes that bias around :math:`-e_t` and retains the random perturbation.
+The shifts do not modify labels or add a second offset when loading ``gnep.restart`` or predicting with ``nep.txt``.
 
 GNEP computes each descriptor's range over the entire training set, including all GPUs.
 It uses a scale of one for constant or numerically unresolved channels, which can occur for isolated atoms or symmetric cells.

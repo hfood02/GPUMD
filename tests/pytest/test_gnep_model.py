@@ -137,7 +137,8 @@ def test_gnep_mixed_gradient(tmp_path, gnep):
         )
 
 
-def test_gnep_isolated_atom(tmp_path, gnep):
+@pytest.mark.parametrize('shift', ['', 'energy_shift 1\n'])
+def test_gnep_isolated_atom(tmp_path, gnep, shift):
     """With no neighbours only the hidden bias, output weight and type bias can learn."""
     (tmp_path / 'train.xyz').write_text(
         '1\nLattice="20 0 0 0 20 0 0 0 20" Properties=species:S:1:pos:R:3:forces:R:3 '
@@ -145,7 +146,7 @@ def test_gnep_isolated_atom(tmp_path, gnep):
     )
     (tmp_path / 'gnep.in').write_text(
         'type 1 Ge\ncutoff 4 4\nn_max 0 0\nbasis_size 0 0\nl_max 2\nneuron 1\n'
-        'batch 1\nepoch 1\nstop_lr 0.001\nseed 42\n'
+        'batch 1\nepoch 1\nstop_lr 0.001\nseed 42\n' + shift
     )
     initial = np.array([0.4, -0.3, 0.2, 0.1, 0.7, 0.2, 0.8, -0.6])
     restart = tmp_path / 'gnep.restart'
@@ -163,6 +164,56 @@ def test_gnep_isolated_atom(tmp_path, gnep):
         np.testing.assert_allclose(
             np.loadtxt(diagnostic), gradient, atol=1e-6, rtol=5e-5, equal_nan=False
         )
+
+
+@pytest.mark.parametrize('counts,energies,weights', [
+    ([[1]], [-2], [1]),
+    ([[1], [3]], [2, -6], [2, 1]),
+    ([[2, 0], [0, 1], [1, 2]], [-6, 2, 1], [1, 1, 1]),
+    ([[1, 1], [0, 2], [3, 1], [1, 0], [2, 1]], [2, 4, -4, -3, 1], [1, 2, 1, 3, 1]),
+    ([[1, 2, 0], [2, 4, 0]], [-5, -10], [1, 1]),
+])
+def test_gnep_energy_shift(tmp_path, gnep, counts, energies, weights):
+    """Freeze Adam to isolate the signed energy offset from subsequent updates."""
+    counts = np.array(counts)
+    elements = ['Ge', 'Sb', 'Te'][:counts.shape[1]]
+    frames = []
+    for row, energy, weight in zip(counts, energies, weights):
+        frames.append(
+            f'{sum(row)}\nLattice="20 0 0 0 20 0 0 0 20" '
+            f'Properties=species:S:1:pos:R:3:forces:R:3 energy={energy} weight={weight} '
+            'virial="0 0 0 0 0 0 0 0 0"\n'
+        )
+        for i, symbol in enumerate(np.repeat(elements, row)):
+            frames.append(f'{symbol} {1 + 1.5 * i} 1 1 0 0 0\n')
+    for name in ('train.xyz', 'test.xyz'):
+        (tmp_path / name).write_text(''.join(frames))
+
+    def frozen(batch, shift):
+        (tmp_path / 'gnep.in').write_text(
+            f"type {len(elements)} {' '.join(elements)}\n"
+            'cutoff 4 4\nn_max 0 0\nbasis_size 0 0\nl_max 2\nneuron 2\n'
+            f'batch {batch}\nepoch 1\nstart_lr 0\nstop_lr 0\nseed 42\nenergy_shift {shift}\n'
+        )
+        subprocess.run([gnep], cwd=tmp_path, check=True)
+        (tmp_path / 'gnep.restart').unlink()
+        model = (tmp_path / 'nep.txt').read_text()
+        refs = np.fromstring(re.search(r'energy_reference (.*)', model)[1], sep=' ')
+        energy = np.loadtxt(tmp_path / 'energy_test.out', ndmin=2)[:, 0]
+        derivatives = [(tmp_path / f'{k}_test.out').read_bytes() for k in ('force', 'virial')]
+        return refs, energy, derivatives
+
+    fractions = counts / counts.sum(axis=1, keepdims=True)
+    target = energies / counts.sum(axis=1)
+    expected = np.linalg.lstsq(
+        fractions * np.array(weights)[:, None], target * weights, rcond=None
+    )[0]
+    base, energy0, derivatives0 = frozen(len(counts), 0)
+    for batch in sorted({1, min(2, len(counts)), len(counts)}):
+        refs, energy, derivatives = frozen(batch, 1)
+        np.testing.assert_allclose(refs - base, expected, atol=3e-7, rtol=0)
+        np.testing.assert_allclose(energy - energy0, fractions @ expected, atol=1e-5, rtol=0)
+        assert derivatives == derivatives0
 
 
 def test_gnep_single_atom_periodic_scaling(tmp_path, gnep):
