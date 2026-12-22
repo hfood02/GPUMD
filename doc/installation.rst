@@ -183,6 +183,16 @@ The default ``lambda_f`` is 2.0.
 * ``seed`` is an optional non-negative integer controlling parameter initialization and data shuffling.
   Without an explicit seed, data shuffling can differ between runs.
 
+The optional ``lr_schedule`` keyword selects the decay after one epoch of linear warmup.
+The default, ``cosine``, uses :math:`c = (1 + \cos(\pi t/T))/2`, where :math:`t` counts
+updates from zero after warmup and :math:`T` is the number of post-warmup updates.
+The learning rate is :math:`\eta_{min} + (\eta_{max} - \eta_{min})c`, with
+:math:`\eta_{max}` set by ``start_lr`` and :math:`\eta_{min}` by ``stop_lr``.
+Use ``lr_schedule shoulder`` to replace :math:`c` by :math:`c(2-c)`.
+For a decreasing schedule this keeps the learning rate higher for longer
+without restarting it or changing the peak rate.
+Do not combine ``lr_schedule`` with ``lr_cos_restart``.
+
 For fresh training, ``energy_shift 1`` initializes each element's energy contribution from a least-squares fit to all training configurations.
 The default (``energy_shift 0``) keeps the random initialization.
 For configuration :math:`c`, the fit minimizes the sum of squared residuals

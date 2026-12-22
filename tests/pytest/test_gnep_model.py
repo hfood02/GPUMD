@@ -235,3 +235,45 @@ def test_gnep_single_atom_periodic_scaling(tmp_path, gnep):
     np.testing.assert_array_equal(scales[[1, 3]], [1, 1])
     assert (scales[[2, 4]] != 1).all()
     assert np.isfinite(np.loadtxt(tmp_path / 'gnep.restart')).all()
+
+
+@pytest.mark.parametrize(
+    'setting, epochs, batch',
+    [('', 10, 4), ('lr_schedule cosine', 10, 2), ('lr_schedule shoulder', 10, 4),
+     ('lr_schedule shoulder', 12, 2), ('lr_schedule shoulder', 1, 2),
+     ('lr_cos_restart 1 1 3 2 1', 7, 4)],
+)
+def test_gnep_learning_rate(tmp_path, gnep, setting, epochs, batch):
+    frames = (ROOT / 'examples/nep_train/train.xyz').read_text().splitlines(keepends=True)
+    atoms = int(frames[0])
+    (tmp_path / 'train.xyz').write_text(''.join(frames[:4 * (atoms + 2)]))
+    (tmp_path / 'gnep.in').write_text(
+        'type 2 Te Pb\ncutoff 6 4\nn_max 4 4\nbasis_size 8 8\nl_max 4\nneuron 30\n'
+        'lambda_v 0\nseed 42\nstart_lr 0.002\nstop_lr 0.0000001\n'
+        f'epoch {epochs}\nbatch {batch}\n{setting}\n'
+    )
+    subprocess.run([gnep], cwd=tmp_path, check=True)
+    steps = 4 // batch
+    # loss.out records the rate used for the last update of each epoch.
+    factors = [(steps - 1) / steps]
+    periods = [3, 3] if setting.startswith('lr_cos_restart') else [epochs - 1]
+    for period in periods:
+        for i in range(1, period + 1):
+            phase = (i * steps - 1) / (period * steps)
+            c = np.cos(np.pi * phase / 2)**2
+            factors.append(1 - (1 - c)**2 if setting == 'lr_schedule shoulder' else c)
+    expected = 1.e-7 + (0.002 - 1.e-7) * np.array(factors)
+    rates = np.loadtxt(tmp_path / 'loss.out', ndmin=2)[:, 8]
+    np.testing.assert_allclose(rates, expected, rtol=0, atol=5.1e-8)
+
+
+@pytest.mark.parametrize(
+    'setting',
+    ['lr_schedule', 'lr_schedule bad', 'lr_schedule shoulder extra',
+     'lr_schedule shoulder\nlr_schedule cosine', 'lr_schedule shoulder\nlr_cos_restart 1',
+     'lr_cos_restart 1\nlr_schedule shoulder'],
+)
+def test_gnep_invalid_learning_rate_schedule(tmp_path, gnep, setting):
+    (tmp_path / 'gnep.in').write_text(f'type 2 Te Pb\n{setting}\n')
+    result = subprocess.run([gnep], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0 and 'lr_schedule' in result.stdout + result.stderr
