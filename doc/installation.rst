@@ -183,6 +183,21 @@ The default ``lambda_f`` is 2.0.
 * ``seed`` is an optional non-negative integer controlling parameter initialization and data shuffling.
   Without an explicit seed, data shuffling can differ between runs.
 
+By default GNEP appends one row to ``loss.out`` and replaces ``nep.txt``, ``gnep.restart``
+and the test predictions (if available) after each epoch. It replaces the training
+predictions every 10 epochs. The reported training errors use predictions from
+the individual optimization steps. The prediction files use the parameters after
+the last update of the reported epoch. A single background writer finishes the
+prediction files and restart before the next report and before normal exit.
+Wait for the restart file to close before copying a complete set of outputs.
+
+Set ``output_interval N`` to a positive integer to report every ``N`` epochs
+and at the final epoch. Training predictions are written every ``10 N`` epochs.
+For ``N > 1`` the final epoch also writes training predictions.
+Historical snapshots are saved every 100 epochs regardless of this setting.
+The default is ``1``. This option does not change the update schedule or
+standalone prediction mode.
+
 The optional ``lr_schedule`` keyword selects the decay after one epoch of linear warmup.
 The default, ``cosine``, uses :math:`c = (1 + \cos(\pi t/T))/2`, where :math:`t` counts
 updates from zero after warmup and :math:`T` is the number of post-warmup updates.

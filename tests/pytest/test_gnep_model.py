@@ -277,3 +277,57 @@ def test_gnep_invalid_learning_rate_schedule(tmp_path, gnep, setting):
     (tmp_path / 'gnep.in').write_text(f'type 2 Te Pb\n{setting}\n')
     result = subprocess.run([gnep], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode != 0 and 'lr_schedule' in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('value', ['', '0', '-1', '2.5', '1 2'])
+def test_gnep_invalid_output_interval(tmp_path, gnep, value):
+    (tmp_path / 'gnep.in').write_text(f'type 1 Ge\noutput_interval {value}\n')
+    result = subprocess.run([gnep], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0 and 'output_interval' in result.stdout + result.stderr
+
+
+def test_gnep_output_schedule(tmp_path, gnep):
+    """Check ordered host snapshots, a partial batch and the last off-cycle report."""
+    frames = [
+        '1\nLattice="20 0 0 0 20 0 0 0 20" Properties=species:S:1:pos:R:3:forces:R:3 '
+        f'energy={n}{label}\nGe 10 10 10 {n} 0 0\n'
+        for n, label in [(3, ''), (1, ' virial="1 0 0 0 1 0 0 0 1"'), (2, '')]
+    ]
+    settings = 'type 1 Ge\ncutoff 6 4\nn_max 0 0\nbasis_size 0 0\nl_max 2\nneuron 1\nbatch 2\nseed 42\n'
+    for name, extra in [('default', ''), ('sparse', 'output_interval 3\n')]:
+        run = tmp_path / name
+        run.mkdir()
+        for file in ('train.xyz', 'test.xyz'):
+            (run / file).write_text(''.join(frames))
+        (run / 'gnep.in').write_text(settings + 'epoch 11\n' + extra)
+        subprocess.run([gnep], cwd=run, check=True)
+        for split, refs in [('test', [3, 1, 2]), ('train', [1, 3, 2])]:
+            for field, width in [('energy', 2), ('force', 6), ('virial', 12), ('stress', 12)]:
+                values = np.loadtxt(run / f'{field}_{split}.out')
+                assert values.shape == (3, width) and np.isfinite(values).all()
+                if field in ('energy', 'force'):
+                    np.testing.assert_array_equal(values[:, width // 2], refs)
+    default = tmp_path / 'default'
+    sparse = tmp_path / 'sparse'
+    dense_loss = np.loadtxt(default / 'loss.out')
+    np.testing.assert_array_equal(dense_loss[:, 0], np.arange(1, 12))
+    np.testing.assert_array_equal(np.loadtxt(sparse / 'loss.out')[:, :9], dense_loss[[2, 5, 8, 10], :9])
+    for file in ('gnep.restart', 'nep.txt', 'energy_test.out', 'force_test.out'):
+        assert (default / file).read_bytes() == (sparse / file).read_bytes()
+    for run, epoch in [(default, 10), (sparse, 11)]:
+        energy = np.loadtxt(run / 'energy_train.out')
+        rmse = np.sqrt(np.mean((energy[:, 0] - energy[:, 1]) ** 2))
+        np.testing.assert_allclose(rmse, dense_loss[epoch - 1, 5], atol=1e-5, rtol=0)
+
+
+@pytest.mark.skipif(not Path('/dev/full').exists(), reason='requires a full device')
+def test_gnep_prediction_write_failure(tmp_path, gnep):
+    frame = ('1\nLattice="20 0 0 0 20 0 0 0 20" Properties=species:S:1:pos:R:3:forces:R:3 '
+             'energy=-1\nGe 10 10 10 0 0 0\n')
+    for file in ('train.xyz', 'test.xyz'):
+        (tmp_path / file).write_text(frame)
+    (tmp_path / 'gnep.in').write_text('type 1 Ge\nepoch 2\nseed 42\n')
+    (tmp_path / 'force_test.out').symlink_to('/dev/full')
+    result = subprocess.run([gnep], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 1 and 'force_test.out' in result.stderr
+    assert 'CUDA Error' not in result.stderr
