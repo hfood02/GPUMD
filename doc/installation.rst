@@ -183,6 +183,11 @@ The default ``lambda_f`` is 2.0.
 * ``seed`` is an optional non-negative integer controlling parameter initialization and data shuffling.
   Without an explicit seed, data shuffling can differ between runs.
 
+GNEP accumulates the force contributions on each atom in double precision and
+rounds the resulting force to single precision for training and prediction.
+This reduces rounding errors when contributions cancel. Parallel reductions
+can still produce small differences between runs with the same seed.
+
 By default GNEP appends one row to ``loss.out`` and replaces ``nep.txt``, ``gnep.restart``
 and the test predictions (if available) after each epoch. It replaces the training
 predictions every 10 epochs. The reported training errors use predictions from

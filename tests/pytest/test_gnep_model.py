@@ -79,6 +79,32 @@ seed 42
         assert result.returncode != 0 and 'nep.txt:' in result.stderr
 
 
+def test_gnep_force_cancellation(tmp_path, gnep):
+    """Inversion symmetry cancels every force contribution at the central atom."""
+    positions = np.indices((5, 5, 5)).reshape(3, -1).T + 6
+    (tmp_path / 'train.xyz').write_text(
+        f'{len(positions)}\nLattice="16 0 0 0 16 0 0 0 16" '
+        'Properties=species:S:1:pos:R:3:forces:R:3 energy=0\n'
+        + ''.join(f'Ge {x} {y} {z} 0 0 0\n' for x, y, z in positions)
+    )
+    (tmp_path / 'gnep.in').write_text(
+        'type 1 Ge\ncutoff 4 4\nn_max 0 0\nbasis_size 0 0\nl_max 2\nneuron 1\nprediction 1\n'
+    )
+    # A radial neuron in the linear region of tanh gives equal and opposite
+    # contributions without relying on the summation order of its descriptors.
+    (tmp_path / 'nep.txt').write_text(
+        'nep 1 Ge\nformat_version 1\nmodel nep\ncutoff 4 4 124 124\n'
+        'n_max 0 0\nbasis_size 0 0\nl_max 2 0 0\nann 1 0\nenergy_reference 0\n'
+        '@ parameters 8\n9.5367431640625e-7\n0\n0\n0\n16777216\n0\n1\n1\n'
+        '@ q_scaler 3\n1\n1\n1\n'
+    )
+    subprocess.run([gnep], cwd=tmp_path, check=True)
+    forces = np.loadtxt(tmp_path / 'force_train.out')[:, :3]
+    assert forces.shape == positions.shape and np.isfinite(forces).all()
+    assert np.linalg.norm(forces[0]) > 1
+    np.testing.assert_allclose(forces[len(positions) // 2], 0, atol=1e-6, rtol=0)
+
+
 def test_gnep_mixed_gradient(tmp_path, gnep):
     """Check a complete Adam step and, in diagnostic builds, every gradient."""
     positions = np.array([[1., 1., 1.], [2.5, 1.2, 1.3], [1.4, 3., 2.]])
