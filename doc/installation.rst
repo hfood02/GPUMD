@@ -183,8 +183,8 @@ The default ``lambda_f`` is 2.0.
 * ``seed`` is an optional non-negative integer controlling parameter initialization and data shuffling.
   Without an explicit seed, data shuffling can differ between runs.
 
-GNEP accumulates the force contributions on each atom in double precision and
-rounds the resulting force to single precision for training and prediction.
+GNEP uses compensated double-precision summation for the force contributions on each atom.
+It rounds the resulting force to single precision for training and prediction.
 This reduces rounding errors when contributions cancel. Parallel reductions
 can still produce small differences between runs with the same seed.
 

@@ -21,6 +21,20 @@ def gnep():
     return require_executable(binary)
 
 
+def _gpumd_predictions(tmp_path, gpumd_command, copies=1):
+    (tmp_path / 'run.in').write_text(
+        f'replicate {copies} 1 1\npotential nep.txt\nvelocity 1\nensemble nve\ntime_step 0\n'
+        'dump_xyz 1 dump.xyz force precision double\nrun 1\n'
+    )
+    subprocess.run([gpumd_command], cwd=tmp_path, check=True)
+    dump = tmp_path / 'dump.xyz'
+    header = dump.read_text().splitlines()[1]
+    energy = float(re.search(r'energy=(\S+)', header)[1])
+    virial = np.fromstring(re.search(r'virial="([^"]+)"', header)[1], sep=' ')
+    forces = np.loadtxt(dump, skiprows=2, usecols=(4, 5, 6))
+    return energy, forces, virial
+
+
 @pytest.mark.parametrize('zbl', ['', 'zbl 2.0\nuse_typewise_cutoff_zbl 0.65\n'])
 def test_gnep_model_roundtrip(tmp_path, gpumd_command, gnep, zbl):
     frames = (ROOT / 'examples/nep_train/train.xyz').read_text().splitlines(keepends=True)
@@ -54,16 +68,13 @@ seed 42
         return energy, forces
 
     energy, forces = predictions()
-    (tmp_path / 'run.in').write_text(
-        'potential nep.txt\nvelocity 1\nensemble nve\ntime_step 0\n'
-        'dump_xyz 1 dump.xyz force precision double\nrun 1\n'
+    # Multi-GPU NEP needs five cutoffs per GPU along the partition direction.
+    copies = 4
+    md_energy, md_forces, _ = _gpumd_predictions(tmp_path, gpumd_command, copies)
+    assert abs(md_energy / (copies * atoms) - energy[0]) < 1e-5
+    np.testing.assert_allclose(
+        md_forces, np.tile(forces[:atoms], (copies, 1)), atol=1e-4, rtol=0, equal_nan=False
     )
-    subprocess.run([gpumd_command], cwd=tmp_path, check=True)
-    dump = tmp_path / 'dump.xyz'
-    md_energy = float(re.search(r'energy=(\S+)', dump.read_text().splitlines()[1])[1])
-    md_forces = np.loadtxt(dump, skiprows=2, usecols=(4, 5, 6))
-    assert abs(md_energy / atoms - energy[0]) < 1e-5
-    np.testing.assert_allclose(md_forces, forces[:atoms], atol=1e-4, rtol=0, equal_nan=False)
 
     config.write_text(settings + 'prediction 1\n')
     for name in ('energy_train.out', 'force_train.out'):
@@ -77,6 +88,80 @@ seed 42
         model.write_text(invalid)
         result = subprocess.run([gnep], cwd=tmp_path, capture_output=True, text=True)
         assert result.returncode != 0 and 'nep.txt:' in result.stderr
+
+
+@pytest.mark.parametrize('mode', ['universal', 'typewise', 'flexible'])
+def test_gnep_zbl_pairs(tmp_path, gnep, gpumd_command, mode):
+    """Isolate nonzero ZBL forces and the switching function with a zero network."""
+    settings = (
+        'type 2 C Si\ncutoff 4 4\nn_max 0 0\nbasis_size 0 0\nl_max 2\nneuron 1\n'
+        'zbl 2\nbatch 2\nepoch 10\nstart_lr 0\nstop_lr 0\nseed 42\n'
+    )
+    screening = [0.18175, 3.1998, 0.50986, 0.94229, 0.28022, 0.4029, 0.02817, 0.20162]
+    # Pair order in zbl.in is C-C, C-Si, Si-Si.
+    pairs = [[1, 2, *screening]] * 3
+    if mode == 'typewise':
+        settings += 'use_typewise_cutoff_zbl 0.75\n'
+        pairs = [[0, min(2, 0.75 * r), *screening] for r in (2, 1 + 1.38667, 2 * 1.38667)]
+    elif mode == 'flexible':
+        pairs = [
+            [0.75, 1.5, 0.2, 3, 0.5, 0.95, 0.25, 0.42, 0.05, 0.21],
+            [1, 1.875, 0.1, 3.1, 0.6, 0.9, 0.27, 0.4, 0.03, 0.2],
+            [1.25, 2, 0.3, 3.2, 0.4, 1, 0.26, 0.45, 0.04, 0.19],
+        ]
+        np.savetxt(tmp_path / 'zbl.in', pairs)
+
+    # Separate dimers so the per-atom forces check each pair independently.
+    dimers = [(0, 0, [0.875, 0, 0]), (1, 0, [1, 0.5, -0.25]), (1, 1, [1.5, -0.5, 0.5])]
+    dimers.extend((0, 1, [r, 0, 0]) for r in (1, 1.75, 1.875, 2, 2.125))
+    atoms = 2 * len(dimers)
+    xyz = (
+        f'{atoms}\nLattice="48 0 0 0 16 0 0 0 16" Properties=species:S:1:pos:R:3:forces:R:3 '
+        'energy=0 virial="0 0 0 0 0 0 0 0 0"\n'
+    )
+    energy = 0.0
+    forces = np.zeros((atoms, 3))
+    virial = np.zeros((3, 3))
+    for i, (a, b, dr) in enumerate(dimers):
+        origin = np.array([2 + 6 * i, 4, 4])
+        for species, (x, y, z) in [(a, origin), (b, origin + dr)]:
+            xyz += f'{"Si" if species else "C"} {x} {y} {z} 0 0 0\n'
+        inner, outer, *coeff = pairs[a + b]
+        r = np.linalg.norm(dr)
+        if r >= outer:
+            continue
+        # Complex-step differentiation of the screened pair energy.
+        t = r + 1e-20j
+        za, zb = (6, 14)[a], (6, 14)[b]
+        u = t * 2.134563 * (za**0.23 + zb**0.23)
+        phi = sum(c * np.exp(-d * u) for c, d in zip(coeff[::2], coeff[1::2]))
+        switch = 1 if r < inner else (1 + np.cos(np.pi * (t - inner) / (outer - inner))) / 2
+        pair = 14.399645 * za * zb * phi * switch / t
+        energy += pair.real
+        forces[2 * i] = pair.imag / 1e-20 * np.asarray(dr) / r
+        forces[2 * i + 1] = -forces[2 * i]
+        virial += np.outer(dr, forces[2 * i + 1])
+
+    # Reverse the atom order in the second shard.
+    lines = xyz.splitlines(keepends=True)
+    (tmp_path / 'model.xyz').write_text(xyz)
+    (tmp_path / 'train.xyz').write_text(xyz + ''.join(lines[:2] + lines[:1:-1]))
+    (tmp_path / 'gnep.in').write_text(settings)
+    np.savetxt(tmp_path / 'gnep.restart', np.zeros(20))
+    subprocess.run([gnep], cwd=tmp_path, check=True)
+    expected = virial[[0, 1, 2, 0, 1, 2], [0, 1, 2, 1, 2, 0]]
+    for name, ref in [
+        ('energy', np.full((2, 1), energy / atoms)),
+        ('force', np.vstack((forces, forces[::-1]))),
+        ('virial', np.tile(expected / atoms, (2, 1))),
+    ]:
+        prediction, _ = np.hsplit(np.loadtxt(tmp_path / f'{name}_train.out'), 2)
+        np.testing.assert_allclose(prediction, ref, atol=1e-6, rtol=5e-5)
+
+    md_energy, md_force, md_virial = _gpumd_predictions(tmp_path, gpumd_command)
+    np.testing.assert_allclose(md_energy, energy, atol=1e-6, rtol=5e-5)
+    np.testing.assert_allclose(md_force, forces, atol=1e-6, rtol=5e-5)
+    np.testing.assert_allclose(md_virial, virial.ravel(), atol=1e-6, rtol=5e-5)
 
 
 def test_gnep_force_cancellation(tmp_path, gnep):
