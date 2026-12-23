@@ -327,6 +327,40 @@ def test_gnep_energy_shift(tmp_path, gnep, counts, energies, weights):
         assert derivatives == derivatives0
 
 
+def test_gnep_global_training_errors(tmp_path, gnep):
+    """A zero model isolates global weighted RMSE from Adam and force accumulation."""
+    # Two GPUs split these frames as [1, 2, 5] and [3, 4]. Rounding shard means
+    # separately changes the last printed digit of both energy and virial.
+    atoms = np.arange(1, 6)
+    weights = np.array([1, 2, 0.5, 1, 0.25])
+    energy = np.array([2449, 5813, 4836, 3678, 3252]) / 1024
+    virial = np.array([0, 719, 7358, 934, 4788]) / 1024
+    frames = []
+    for n, w, e, v in zip(atoms, weights, energy, virial):
+        label = f' virial="{n * v} 0 0 0 0 0 0 0 0"' if n > 1 else ''
+        frames.append(
+            f'{n}\nLattice="20 0 0 0 20 0 0 0 20" Properties=species:S:1:pos:R:3:forces:R:3 '
+            f'energy={n * e} weight={w}{label}\n'
+        )
+        frames.extend(f'Ge {1 + 2 * i} 1 1 1 0 0\n' for i in range(n))
+    for name in ('train.xyz', 'test.xyz'):
+        (tmp_path / name).write_text(''.join(frames))
+    (tmp_path / 'gnep.in').write_text(
+        'type 1 Ge\ncutoff 4 4\nn_max 0 0\nbasis_size 0 0\nl_max 2\nneuron 1\n'
+        'batch 5\nepoch 1\nstart_lr 0\nstop_lr 0\nseed 42\n'
+    )
+    np.savetxt(tmp_path / 'gnep.restart', np.zeros(8))
+    subprocess.run([gnep], cwd=tmp_path, check=True)
+    row = (tmp_path / 'loss.out').read_text().split()
+    for start, weight in [(2, weights), (5, np.ones_like(weights))]:
+        expected = [
+            np.sqrt(np.mean((energy * weight) ** 2)),
+            np.sqrt(np.dot(atoms, weight ** 2) / (3 * atoms.sum())),
+            np.linalg.norm(virial[1:] * weight[1:]) / np.sqrt(6 * (len(atoms) - 1)),
+        ]
+        assert row[start:start + 3] == [f'{x:.5f}' for x in expected]
+
+
 def test_gnep_single_atom_periodic_scaling(tmp_path, gnep):
     """Opposite periodic images cancel odd harmonics even in a sheared cell."""
     frames = [

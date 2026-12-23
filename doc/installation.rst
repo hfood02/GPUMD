@@ -250,6 +250,9 @@ Global batch size and multi-GPU efficiency
 For example, ``batch 4`` selects a global batch of four configurations on either one or four GPUs.
 Keep the batch size, dataset, seed, and number of epochs fixed when comparing GPU counts.
 Changing the batch size can change the training trajectory.
+GNEP combines the energy, force, and virial errors in the original order of the
+configurations within each global batch, regardless of their assignment to GPUs.
+Gradient accumulation can still depend on the order of parallel operations.
 
 Each participating GPU needs at least one configuration from the batch.
 ``batch 1`` therefore uses only one GPU per step.
