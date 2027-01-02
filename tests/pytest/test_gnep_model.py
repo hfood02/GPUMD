@@ -229,7 +229,7 @@ def test_gnep_force_cancellation(tmp_path, gnep):
     np.testing.assert_allclose(forces[len(positions) // 2], 0, atol=1e-6, rtol=0)
 
 
-@pytest.mark.parametrize('order', [2, 4, 8])
+@pytest.mark.parametrize('order', range(2, 9))
 def test_gnep_mixed_gradient(tmp_path, gnep, order):
     """Check a complete Adam step and, in diagnostic builds, every gradient."""
     positions = np.array([[1., 1., 1.], [2.5, 1.2, 1.3], [1.4, 3., 2.]])
@@ -467,7 +467,7 @@ def test_gnep_repeated_shards(tmp_path, gnep, epochs, sizes):
         np.testing.assert_allclose(np.loadtxt(f), expected, rtol=5e-5, atol=1e-6, equal_nan=False)
 
 
-@pytest.mark.parametrize(('angular_order', 'n_max'), [(2, '3 2'), (4, '12 0'), (8, '3 2')])
+@pytest.mark.parametrize(('angular_order', 'n_max'), [(order, '3 2') for order in range(2, 9)] + [(4, '12 0')])
 def test_gnep_neighbor_groups(tmp_path, gnep, angular_order, n_max):
     """Cached training pairs and fresh test pairs must agree at fixed parameters."""
     frames = []
