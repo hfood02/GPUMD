@@ -434,8 +434,8 @@ def test_gnep_clipped_adam(tmp_path, gnep, batch):
     np.testing.assert_allclose(np.loadtxt(restart), expected, atol=1e-6, rtol=5e-5, equal_nan=False)
 
 
-@pytest.mark.parametrize('epochs', [10, 20])
-def test_gnep_repeated_shards(tmp_path, gnep, epochs):
+@pytest.mark.parametrize(('epochs', 'sizes'), [(10, (4, 5)), (20, (4, 5)), (20, (1, 2, 2, 2, 2))])
+def test_gnep_repeated_shards(tmp_path, gnep, epochs, sizes):
     """Revisit uneven batches and compare cached training geometry with fresh prediction."""
     frames = []
     for i in range(9):
@@ -448,16 +448,19 @@ def test_gnep_repeated_shards(tmp_path, gnep, epochs):
         )
     settings = 'type 1 Ge\ncutoff 6 4\nn_max 1 1\nbasis_size 1 1\nl_max 2\nneuron 3\nseed 42\n'
     (tmp_path / 'train.xyz').write_text(''.join(frames))
-    (tmp_path / 'gnep.in').write_text(settings + f'batch 5\nepoch {epochs}\nenergy_shift 1\n')
+    (tmp_path / 'gnep.in').write_text(settings + f'batch {max(sizes)}\nepoch {epochs}\nenergy_shift 1\n')
     result = subprocess.run([gnep], cwd=tmp_path, capture_output=True, text=True, check=True, timeout=90)
     devices = int(re.search(r'number of GPUs = (\d+)', result.stdout)[1])
     plan = re.findall(r'active_gpus=(\d+) configurations=(\d+)', result.stdout)
-    assert len(plan) == 2 * epochs
-    for i in range(0, len(plan), 2):
-        assert sorted((int(g), int(c)) for g, c in plan[i:i + 2]) == [(min(devices, c), c) for c in (4, 5)]
+    batches = len(sizes)
+    assert len(plan) == batches * epochs
+    expected = [(min(devices, c), c) for c in sizes]
+    for i in range(0, len(plan), batches):
+        assert sorted((int(g), int(c)) for g, c in plan[i:i + batches]) == expected
     files = [tmp_path / f'{field}_train.out' for field in ('energy', 'force', 'virial', 'stress')]
     trained = [np.loadtxt(f) for f in files]
-    (tmp_path / 'train.xyz').write_text(''.join(frames[::2] + frames[1::2]))
+    ordered = [frame for i in range(batches) for frame in frames[i::batches]]
+    (tmp_path / 'train.xyz').write_text(''.join(ordered))
     (tmp_path / 'gnep.in').write_text(settings + 'prediction 1\nbatch 9\n')
     subprocess.run([gnep], cwd=tmp_path, check=True, timeout=90)
     for f, expected in zip(files, trained):
@@ -604,7 +607,8 @@ def test_gnep_force_row_order(tmp_path, gnep):
                 f'Properties=species:S:1:pos:R:3:forces:R:3 energy={i * atoms}\n'
             )
             for j in range(atoms):
-                stream.write(f'Ge {4 * (j % 8)} {4 * (j // 8 % 4)} {4 * (j // 32)} {i} {j} {-j}\n')
+                ref = f'{i} {j} {-j}' if j else '1.234567 -1.234567e-5 12.5'
+                stream.write(f'Ge {4 * (j % 8)} {4 * (j // 8 % 4)} {4 * (j // 32)} {ref}\n')
     (tmp_path / 'gnep.in').write_text(
         'type 1 Ge\ncutoff 3 3\nn_max 0 0\nbasis_size 0 0\nl_max 2\nneuron 1\n'
         f'batch {batch}\nepoch 1\noutput_interval 2\nseed 42\n'
@@ -613,8 +617,12 @@ def test_gnep_force_row_order(tmp_path, gnep):
     batches = (frames + batch - 1) // batch
     order = [i for start in range(batches) for i in range(start, frames, batches)]
     index = np.tile(np.arange(atoms), frames)
-    expected = np.column_stack((np.repeat(order, atoms), index, -index))
-    forces = np.loadtxt(tmp_path / 'force_train.out')
+    expected = np.column_stack((np.repeat(order, atoms), index, -index)).astype(float)
+    expected[::atoms] = [1.23457, -1.23457e-5, 12.5]
+    output = tmp_path / 'force_train.out'
+    lines = output.read_bytes().splitlines(keepends=True)
+    assert all(line.endswith(b' 1.23457 -1.23457e-05 12.5\n') for line in lines[::atoms])
+    forces = np.loadtxt(output)
     np.testing.assert_array_equal(forces[:, :3], np.zeros_like(expected))
     np.testing.assert_array_equal(forces[:, 3:], expected)
 
